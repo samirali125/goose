@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rmcp::model::{Annotations, CallToolResult, ContentBlock, TextContent};
+use rmcp::model::{Annotations, CallToolResult, ContentBlock, MetaObject, TextContent};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -58,15 +58,37 @@ impl EditTools {
         }
 
         let is_new = !path.exists();
+        let old_content = if is_new {
+            None
+        } else {
+            fs::read_to_string(&path).ok()
+        };
 
         match fs::write(path, &params.content) {
             Ok(()) => {
                 let line_count = params.content.lines().count();
                 let action = if is_new { "Created" } else { "Wrote" };
-                CallToolResult::success(vec![visible_text(format!(
+                let mut result = CallToolResult::success(vec![visible_text(format!(
                     "{} {} ({} lines)",
                     action, params.path, line_count
-                ))])
+                ))]);
+                result.meta = Some(MetaObject(
+                    serde_json::json!({
+                        "acp_diff": {
+                            "path": params.path,
+                            "oldText": old_content,
+                            "newText": params.content,
+                        },
+                        "tool_locations": [{
+                            "path": params.path,
+                            "line": 1,
+                        }],
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ));
+                result
             }
             Err(error) => CallToolResult::error(vec![visible_text(format!(
                 "Failed to write {}: {}",
@@ -107,10 +129,27 @@ impl EditTools {
             Ok(()) => {
                 let old_lines = params.before.lines().count();
                 let new_lines = params.after.lines().count();
-                CallToolResult::success(vec![visible_text(format!(
+                let mut result = CallToolResult::success(vec![visible_text(format!(
                     "Edited {} ({} lines -> {} lines)",
                     params.path, old_lines, new_lines
-                ))])
+                ))]);
+                result.meta = Some(MetaObject(
+                    serde_json::json!({
+                        "acp_diff": {
+                            "path": params.path,
+                            "oldText": content,
+                            "newText": new_content,
+                        },
+                        "tool_locations": [{
+                            "path": params.path,
+                            "line": 1,
+                        }],
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ));
+                result
             }
             Err(error) => CallToolResult::error(vec![visible_text(format!(
                 "Failed to write {}: {}",

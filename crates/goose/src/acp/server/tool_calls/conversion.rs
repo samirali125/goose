@@ -2,11 +2,12 @@ use crate::agents::extension_manager::TRUSTED_TOOL_UPDATE_META_KEY;
 use crate::conversation::message::{Message, ToolNameParts, ToolRequest, ToolResponse};
 use crate::mcp_utils::ToolResult;
 use agent_client_protocol::schema::v1::{
-    BlobResourceContents, Content, ContentBlock, EmbeddedResource, EmbeddedResourceResource,
+    BlobResourceContents, Content, ContentBlock, Diff, EmbeddedResource, EmbeddedResourceResource,
     ImageContent, Meta, TextContent, TextResourceContents, ToolCall, ToolCallContent, ToolCallId,
     ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use rmcp::model::{CallToolResult, ContentBlock as RmcpContentBlock, ResourceContents};
+use std::path::PathBuf;
 
 use super::super::message_meta::merge_message_meta;
 
@@ -212,12 +213,25 @@ fn extract_tool_locations_from_request(tool_request: &ToolRequest) -> Vec<ToolCa
     vec![ToolCallLocation::new(path).line(line)]
 }
 
+fn extract_acp_diff(tool_response: &ToolResponse) -> Option<ToolCallContent> {
+    let result = tool_response.tool_result.as_ref().ok()?;
+    let diff_value = result.meta.as_ref()?.get("acp_diff")?;
+    let path = diff_value.get("path").and_then(|value| value.as_str())?;
+    let new_text = diff_value.get("newText").and_then(|value| value.as_str())?;
+    let mut diff = Diff::new(PathBuf::from(path), new_text);
+    if let Some(old_text) = diff_value.get("oldText").and_then(|value| value.as_str()) {
+        diff = diff.old_text(old_text);
+    }
+    Some(ToolCallContent::Diff(diff))
+}
+
 const INTERNAL_TOOL_RESULT_META_KEYS: &[&str] = &[
     TRUSTED_TOOL_UPDATE_META_KEY,
     "goose",
     "subagent_session_id",
     "foreground_subagent",
     "tool_locations",
+    "acp_diff",
     "platform_notification",
     "goose_extension_mutation",
 ];
@@ -337,7 +351,11 @@ pub(crate) fn tool_call_update_fields_from_response(
     if let Some(raw_output) = extract_tool_raw_output(&tool_response.tool_result) {
         fields = fields.raw_output(raw_output);
     }
-    fields = fields.content(build_tool_call_content(&tool_response.tool_result));
+    let mut content = build_tool_call_content(&tool_response.tool_result);
+    if let Some(diff) = extract_acp_diff(tool_response) {
+        content.push(diff);
+    }
+    fields = fields.content(content);
 
     let locations = extract_tool_locations_from_response(tool_response).unwrap_or_else(|| {
         tool_request
@@ -892,6 +910,38 @@ mod tests {
 
     mod tool_call_update_fields_from_response {
         use super::*;
+
+        #[test]
+        fn includes_edit_as_acp_diff_content() {
+            let mut result =
+                CallToolResult::success(vec![RmcpContent::text("Wrote /tmp/request.txt")]);
+            result.meta = Some(rmcp::model::MetaObject(
+                serde_json::json!({
+                    "acp_diff": {
+                        "path": "/tmp/request.txt",
+                        "oldText": "before",
+                        "newText": "after",
+                    }
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ));
+            let response = response_from_tool_result(Ok(result));
+
+            let fields = tool_call_update_fields_from_response(&response, None);
+
+            let diff = fields.content.as_deref().and_then(|content| {
+                content.iter().find_map(|content| match content {
+                    ToolCallContent::Diff(diff) => Some(diff),
+                    _ => None,
+                })
+            });
+            let diff = diff.expect("expected ACP diff content");
+            assert_eq!(diff.path, PathBuf::from("/tmp/request.txt"));
+            assert_eq!(diff.old_text.as_deref(), Some("before"));
+            assert_eq!(diff.new_text, "after");
+        }
 
         #[test]
         fn includes_ordinary_success_details() {
