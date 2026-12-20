@@ -31,9 +31,10 @@ fn visible_text(text: impl Into<String>) -> ContentBlock {
 
 fn unified_diff(path: &str, old_content: Option<&str>, new_content: &str) -> String {
     let old_content = old_content.unwrap_or_default();
+    let diff_path = path.trim_start_matches(['/', '\\']);
     TextDiff::from_lines(old_content, new_content)
         .unified_diff()
-        .header(&format!("a/{path}"), &format!("b/{path}"))
+        .header(&format!("a/{diff_path}"), &format!("b/{diff_path}"))
         .context_radius(3)
         .to_string()
 }
@@ -312,6 +313,15 @@ mod tests {
             ContentBlock::Text(text) => &text.text,
             _ => panic!("expected text"),
         }
+    }
+
+    #[test]
+    fn unified_diff_normalizes_absolute_paths() {
+        let diff = unified_diff("/Projects/work/snake.sh", Some("old"), "new");
+
+        assert!(diff.contains("--- a/Projects/work/snake.sh"));
+        assert!(diff.contains("+++ b/Projects/work/snake.sh"));
+        assert!(!diff.contains("a//Projects"));
     }
 
     #[test]

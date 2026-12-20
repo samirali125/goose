@@ -104,6 +104,9 @@ fn build_initial_tool_call(tool_request: &ToolRequest, include_generated_title: 
         .map(|a| serde_json::Value::Object(a.clone()));
     let default_tool_call_title = default_tool_title(&tool_name, args_value.as_ref());
     let goose_meta = goose_tool_call_meta(tool_request);
+    let diff_content = args_value
+        .as_ref()
+        .and_then(|args| edit_diff_from_arguments(&tool_name, args));
 
     let initial_title = if include_generated_title {
         tool_request
@@ -119,8 +122,24 @@ fn build_initial_tool_call(tool_request: &ToolRequest, include_generated_title: 
     if let Some(args) = args_value {
         tool_call = tool_call.raw_input(args);
     }
+    if let Some(diff) = diff_content {
+        tool_call = tool_call.content(vec![diff]);
+    }
 
     tool_call.meta(goose_meta)
+}
+
+fn edit_diff_from_arguments(tool_name: &str, args: &serde_json::Value) -> Option<ToolCallContent> {
+    if tool_name.rsplit("__").next() != Some("edit") {
+        return None;
+    }
+    let obj = args.as_object()?;
+    let path = obj.get("path")?.as_str()?;
+    let before = obj.get("before")?.as_str()?;
+    let after = obj.get("after")?.as_str()?;
+    Some(ToolCallContent::Diff(
+        Diff::new(PathBuf::from(path), after).old_text(before),
+    ))
 }
 
 pub(crate) fn build_initial_tool_call_with_message_meta(
@@ -326,6 +345,21 @@ fn build_tool_call_content(tool_result: &ToolResult<CallToolResult>) -> Vec<Tool
     }
 }
 
+fn build_tool_call_content_without_text(
+    tool_result: &ToolResult<CallToolResult>,
+) -> Vec<ToolCallContent> {
+    build_tool_call_content(tool_result)
+        .into_iter()
+        .filter(|content| {
+            !matches!(
+                content,
+                ToolCallContent::Content(content)
+                    if matches!(content.content, ContentBlock::Text(_))
+            )
+        })
+        .collect()
+}
+
 fn extract_tool_raw_output(tool_result: &ToolResult<CallToolResult>) -> Option<serde_json::Value> {
     tool_result
         .as_ref()
@@ -351,8 +385,13 @@ pub(crate) fn tool_call_update_fields_from_response(
     if let Some(raw_output) = extract_tool_raw_output(&tool_response.tool_result) {
         fields = fields.raw_output(raw_output);
     }
-    let mut content = build_tool_call_content(&tool_response.tool_result);
-    if let Some(diff) = extract_acp_diff(tool_response) {
+    let diff = extract_acp_diff(tool_response);
+    let mut content = if diff.is_some() {
+        build_tool_call_content_without_text(&tool_response.tool_result)
+    } else {
+        build_tool_call_content(&tool_response.tool_result)
+    };
+    if let Some(diff) = diff {
         content.push(diff);
     }
     fields = fields.content(content);
@@ -452,6 +491,36 @@ mod tests {
         use super::*;
         use crate::conversation::message::TOOL_META_TITLE_KEY;
         use rmcp::model::ErrorData;
+
+        #[test]
+        fn attaches_edit_diff_to_initial_tool_call() {
+            let arguments = json_object(vec![
+                ("path", serde_json::json!("/tmp/snake.sh")),
+                ("before", serde_json::json!("# old")),
+                ("after", serde_json::json!("# new")),
+            ]);
+            let request = ToolRequest {
+                id: "req_edit".to_string(),
+                tool_call: Ok(
+                    CallToolRequestParams::new("developer__edit").with_arguments(arguments)
+                ),
+                metadata: None,
+                tool_meta: None,
+            };
+
+            let tool_call = build_initial_tool_call(&request, false);
+            let diff = tool_call.content.iter().find_map(|content| {
+                if let ToolCallContent::Diff(diff) = content {
+                    Some(diff)
+                } else {
+                    None
+                }
+            });
+            let diff = diff.expect("expected edit diff content");
+            assert_eq!(diff.path, PathBuf::from("/tmp/snake.sh"));
+            assert_eq!(diff.old_text.as_deref(), Some("# old"));
+            assert_eq!(diff.new_text, "# new");
+        }
 
         #[test]
         fn uses_default_title_and_preserves_request_data() {
@@ -931,6 +1000,14 @@ mod tests {
 
             let fields = tool_call_update_fields_from_response(&response, None);
 
+            assert_eq!(
+                fields
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.len() == 1),
+                true,
+                "edit responses should contain only the native diff block"
+            );
             let diff = fields.content.as_deref().and_then(|content| {
                 content.iter().find_map(|content| match content {
                     ToolCallContent::Diff(diff) => Some(diff),

@@ -799,7 +799,7 @@ fn is_shell_tool_name(name: &str) -> bool {
 }
 
 fn is_file_tool_name(name: &str) -> bool {
-    matches!(name, "write" | "edit")
+    matches!(name.rsplit("__").next().unwrap_or(name), "write" | "edit")
 }
 
 pub fn render_error(message: &str) {
@@ -889,6 +889,13 @@ pub fn render_builtin_error(names: &str, error: &str) {
     println!();
 }
 
+fn format_edit_diff(before: &str, after: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.extend(before.lines().map(|line| format!("- {line}")));
+    lines.extend(after.lines().map(|line| format!("+ {line}")));
+    lines
+}
+
 fn render_text_editor_request(call: &CallToolRequestParams, debug: bool) {
     print_tool_header(call);
 
@@ -901,7 +908,18 @@ fn render_text_editor_request(call: &CallToolRequestParams, debug: bool) {
             );
         }
 
-        if let Some(args) = &call.arguments {
+        let before = args.get("before").and_then(Value::as_str);
+        let after = args.get("after").and_then(Value::as_str);
+        if let (Some(before), Some(after)) = (before, after) {
+            println!("    {}", style("diff").dim());
+            for line in format_edit_diff(before, after) {
+                if let Some(text) = line.strip_prefix("- ") {
+                    println!("      {}", style(format!("- {text}")).red());
+                } else if let Some(text) = line.strip_prefix("+ ") {
+                    println!("      {}", style(format!("+ {text}")).green());
+                }
+            }
+        } else {
             let mut other_args = serde_json::Map::new();
             for (k, v) in args {
                 if k != "path" {
@@ -1779,6 +1797,16 @@ mod tests {
     use serde_json::json;
     use std::env;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn edit_diff_formats_removed_and_added_lines() {
+        let lines = format_edit_diff("old line\nshared", "new line\nshared");
+
+        assert_eq!(
+            lines,
+            vec!["- old line", "- shared", "+ new line", "+ shared",]
+        );
+    }
 
     #[test]
     fn recognizes_current_and_legacy_final_output_calls() {
