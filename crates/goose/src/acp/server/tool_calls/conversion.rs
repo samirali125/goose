@@ -104,9 +104,6 @@ fn build_initial_tool_call(tool_request: &ToolRequest, include_generated_title: 
         .map(|a| serde_json::Value::Object(a.clone()));
     let default_tool_call_title = default_tool_title(&tool_name, args_value.as_ref());
     let goose_meta = goose_tool_call_meta(tool_request);
-    let diff_content = args_value
-        .as_ref()
-        .and_then(|args| edit_diff_from_arguments(&tool_name, args));
 
     let initial_title = if include_generated_title {
         tool_request
@@ -120,26 +117,24 @@ fn build_initial_tool_call(tool_request: &ToolRequest, include_generated_title: 
     let mut tool_call = ToolCall::new(ToolCallId::new(tool_request.id.clone()), initial_title)
         .status(ToolCallStatus::Pending);
     if let Some(args) = args_value {
-        tool_call = tool_call.raw_input(args);
-    }
-    if let Some(diff) = diff_content {
-        tool_call = tool_call.content(vec![diff]);
+        tool_call = tool_call.raw_input(edit_raw_input(&tool_name, args));
     }
 
     tool_call.meta(goose_meta)
 }
 
-fn edit_diff_from_arguments(tool_name: &str, args: &serde_json::Value) -> Option<ToolCallContent> {
+fn edit_raw_input(tool_name: &str, args: serde_json::Value) -> serde_json::Value {
     if tool_name.rsplit("__").next() != Some("edit") {
-        return None;
+        return args;
     }
-    let obj = args.as_object()?;
-    let path = obj.get("path")?.as_str()?;
-    let before = obj.get("before")?.as_str()?;
-    let after = obj.get("after")?.as_str()?;
-    Some(ToolCallContent::Diff(
-        Diff::new(PathBuf::from(path), after).old_text(before),
-    ))
+    let Some(obj) = args.as_object() else {
+        return args;
+    };
+    let mut raw_input = serde_json::Map::new();
+    if let Some(path) = obj.get("path") {
+        raw_input.insert("path".to_string(), path.clone());
+    }
+    serde_json::Value::Object(raw_input)
 }
 
 pub(crate) fn build_initial_tool_call_with_message_meta(
@@ -163,7 +158,7 @@ pub(crate) fn build_permission_tool_call_update(
         .title(default_tool_title(tool_name, Some(&arguments)))
         .kind(ToolKind::default())
         .status(ToolCallStatus::Pending)
-        .raw_input(arguments);
+        .raw_input(edit_raw_input(tool_name, arguments));
 
     if let Some(prompt) = prompt {
         fields = fields.content(vec![ToolCallContent::Content(Content::new(
@@ -493,11 +488,11 @@ mod tests {
         use rmcp::model::ErrorData;
 
         #[test]
-        fn attaches_edit_diff_to_initial_tool_call() {
+        fn edit_raw_input_hides_before_and_after() {
             let arguments = json_object(vec![
                 ("path", serde_json::json!("/tmp/snake.sh")),
-                ("before", serde_json::json!("# old")),
-                ("after", serde_json::json!("# new")),
+                ("before", serde_json::json!("old")),
+                ("after", serde_json::json!("new")),
             ]);
             let request = ToolRequest {
                 id: "req_edit".to_string(),
@@ -509,17 +504,11 @@ mod tests {
             };
 
             let tool_call = build_initial_tool_call(&request, false);
-            let diff = tool_call.content.iter().find_map(|content| {
-                if let ToolCallContent::Diff(diff) = content {
-                    Some(diff)
-                } else {
-                    None
-                }
-            });
-            let diff = diff.expect("expected edit diff content");
-            assert_eq!(diff.path, PathBuf::from("/tmp/snake.sh"));
-            assert_eq!(diff.old_text.as_deref(), Some("# old"));
-            assert_eq!(diff.new_text, "# new");
+
+            assert_eq!(
+                tool_call.raw_input,
+                Some(serde_json::json!({"path": "/tmp/snake.sh"}))
+            );
         }
 
         #[test]
