@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use rmcp::model::{Annotations, CallToolResult, ContentBlock, MetaObject, TextContent};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use similar::TextDiff;
 
 const NO_MATCH_PREVIEW_LINES: usize = 20;
 
@@ -26,6 +27,15 @@ fn visible_text(text: impl Into<String>) -> ContentBlock {
     ContentBlock::Text(
         TextContent::new(text).with_annotations(Annotations::default().with_priority(0.0)),
     )
+}
+
+fn unified_diff(path: &str, old_content: Option<&str>, new_content: &str) -> String {
+    let old_content = old_content.unwrap_or_default();
+    TextDiff::from_lines(old_content, new_content)
+        .unified_diff()
+        .header(&format!("a/{path}"), &format!("b/{path}"))
+        .context_radius(3)
+        .to_string()
 }
 
 impl EditTools {
@@ -69,8 +79,11 @@ impl EditTools {
                 let line_count = params.content.lines().count();
                 let action = if is_new { "Created" } else { "Wrote" };
                 let mut result = CallToolResult::success(vec![visible_text(format!(
-                    "{} {} ({} lines)",
-                    action, params.path, line_count
+                    "{} {} ({} lines)\n\n{}",
+                    action,
+                    params.path,
+                    line_count,
+                    unified_diff(&params.path, old_content.as_deref(), &params.content)
                 ))]);
                 result.meta = Some(MetaObject(
                     serde_json::json!({
@@ -130,8 +143,11 @@ impl EditTools {
                 let old_lines = params.before.lines().count();
                 let new_lines = params.after.lines().count();
                 let mut result = CallToolResult::success(vec![visible_text(format!(
-                    "Edited {} ({} lines -> {} lines)",
-                    params.path, old_lines, new_lines
+                    "Edited {} ({} lines -> {} lines)\n\n{}",
+                    params.path,
+                    old_lines,
+                    new_lines,
+                    unified_diff(&params.path, Some(&content), &new_content)
                 ))]);
                 result.meta = Some(MetaObject(
                     serde_json::json!({
@@ -328,6 +344,11 @@ mod tests {
 
         assert!(!result.is_error.unwrap_or(false));
         assert_eq!(fs::read_to_string(&path).unwrap(), "new content");
+        let text = extract_text(&result);
+        assert!(text.contains("--- a/"));
+        assert!(text.contains("+++ b/"));
+        assert!(text.contains("-old content"));
+        assert!(text.contains("+new content"));
     }
 
     #[test]
@@ -362,6 +383,9 @@ mod tests {
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.contains("println!(\"world\");"));
         assert!(!content.contains("println!(\"hello\");"));
+        let text = extract_text(&result);
+        assert!(text.contains("-    println!(\"hello\");"));
+        assert!(text.contains("+    println!(\"world\");"));
     }
 
     #[test]

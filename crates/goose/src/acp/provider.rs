@@ -306,7 +306,15 @@ impl AcpProvider {
     /// via a config option (e.g. Copilot) need this so resumed or switched
     /// sessions actually use the requested model instead of the agent default.
     async fn apply_model_if_changed(&self, model_name: &str) -> Result<()> {
-        let Some(config_id) = &self.config.model_config_option_id else {
+        let config_id = self
+            .config
+            .model_config_option_id
+            .as_deref()
+            .map(str::to_string)
+            .or_else(|| {
+                model_option(&self.agent.snapshot().config_options).map(|option| option.id.clone())
+            });
+        let Some(config_id) = config_id else {
             return Ok(());
         };
         if model_name == ACP_CURRENT_MODEL
@@ -321,7 +329,7 @@ impl AcpProvider {
         } else {
             model_name.to_owned()
         };
-        self.agent.set_config_option(config_id, &value).await?;
+        self.agent.set_config_option(&config_id, &value).await?;
         *self.applied_model.lock().unwrap() = Some(model_name.to_string());
         Ok(())
     }
@@ -692,7 +700,7 @@ impl Provider for AcpProvider {
     }
 
     async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
-        option_in_category(&self.agent.snapshot().config_options, "model")
+        model_option(&self.agent.snapshot().config_options)
             .map(|option| {
                 option
                     .values
@@ -713,6 +721,11 @@ fn option_in_category<'a>(options: &'a [ConfigOption], category: &str) -> Option
     options
         .iter()
         .find(|option| option.category.as_deref() == Some(category))
+}
+
+fn model_option<'a>(options: &'a [ConfigOption]) -> Option<&'a ConfigOption> {
+    option_in_category(options, "model")
+        .or_else(|| options.iter().find(|option| option.id == "model"))
 }
 
 fn initial_mode_candidates(config: &AcpProviderConfig, goose_mode: GooseMode) -> Vec<String> {
@@ -2894,6 +2907,28 @@ mod tests {
             Err(ProviderError::RequestFailed(
                 "acp-test: agent returned no model config_options".to_string()
             ))
+        );
+    }
+
+    #[tokio::test]
+    async fn supported_models_fall_back_to_model_option_id() {
+        let (provider, _agent) = test_provider(MockAgent {
+            config_options: vec![SessionConfigOption::select(
+                "model",
+                "Model",
+                "default",
+                vec![
+                    SessionConfigSelectOption::new("default", "Default"),
+                    SessionConfigSelectOption::new("sonnet", "Sonnet"),
+                ],
+            )],
+            ..Default::default()
+        })
+        .await;
+
+        assert_eq!(
+            provider.fetch_supported_models().await.unwrap(),
+            ["default", "sonnet"]
         );
     }
 

@@ -972,14 +972,9 @@ impl CliSession {
             return Ok(());
         }
 
-        if goose::providers::is_acp_provider(target_provider_name) {
-            output::render_error(
-                "Session model switching is not supported for ACP providers in the CLI.",
-            );
-            return Ok(());
-        }
-
-        if provider.manages_own_context() {
+        let current_is_acp = goose::providers::is_acp_provider(&current_provider_name);
+        let target_is_acp = goose::providers::is_acp_provider(target_provider_name);
+        if provider.manages_own_context() && !current_is_acp && !target_is_acp {
             output::render_error(&format!(
                 "Session model or provider switching is not supported for provider '{}' because it manages its own conversation context.",
                 current_provider_name
@@ -1070,7 +1065,9 @@ impl CliSession {
             }
         };
 
-        if new_provider.manages_own_context() {
+        if new_provider.manages_own_context()
+            && !goose::providers::is_acp_provider(target_provider_name)
+        {
             output::render_error(&format!(
                 "Session provider switching is not supported for '{}' because it manages its own conversation context.",
                 target_provider_name
@@ -1845,7 +1842,16 @@ impl CliSession {
             .list_prompts(CancellationToken::default())
             .await;
         let all_providers = goose::providers::providers().await;
-        let session_provider = services.provider(session_id).await?.get_name().to_string();
+        let session_provider_instance = services.provider(session_id).await?;
+        let session_provider = session_provider_instance.get_name().to_string();
+        let live_acp_models = if goose::providers::is_acp_provider(&session_provider) {
+            session_provider_instance
+                .fetch_supported_models()
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let provider_ids: Vec<String> = all_providers.iter().map(|(m, _)| m.name.clone()).collect();
         let inventory_models: HashMap<String, Vec<String>> = {
@@ -1896,13 +1902,21 @@ impl CliSession {
         }
 
         cache.provider_names = all_providers.iter().map(|(m, _)| m.name.clone()).collect();
-        cache.current_session_provider = session_provider;
+        cache.current_session_provider = session_provider.clone();
         cache.provider_models.clear();
         for (metadata, _) in &all_providers {
             let mut models = inventory_models
                 .get(&metadata.name)
                 .cloned()
                 .unwrap_or_default();
+
+            if metadata.name == session_provider && !live_acp_models.is_empty() {
+                for model in &live_acp_models {
+                    if !models.contains(model) {
+                        models.push(model.clone());
+                    }
+                }
+            }
 
             if let Some(model) = configured_models.get(&metadata.name) {
                 if !models.contains(model) {
