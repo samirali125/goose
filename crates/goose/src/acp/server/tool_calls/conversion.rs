@@ -115,7 +115,8 @@ fn build_initial_tool_call(tool_request: &ToolRequest, include_generated_title: 
     };
 
     let mut tool_call = ToolCall::new(ToolCallId::new(tool_request.id.clone()), initial_title)
-        .status(ToolCallStatus::Pending);
+        .status(ToolCallStatus::Pending)
+        .kind(tool_kind(&tool_name));
     if let Some(args) = args_value {
         tool_call = tool_call.raw_input(edit_raw_input(&tool_name, args));
     }
@@ -137,6 +138,18 @@ fn edit_raw_input(tool_name: &str, args: serde_json::Value) -> serde_json::Value
     serde_json::Value::Object(raw_input)
 }
 
+fn tool_kind(tool_name: &str) -> ToolKind {
+    match tool_name.rsplit("__").next().unwrap_or(tool_name) {
+        "edit" | "write" => ToolKind::Edit,
+        "read" => ToolKind::Read,
+        "shell" => ToolKind::Execute,
+        "search" => ToolKind::Search,
+        "delete" => ToolKind::Delete,
+        "move" => ToolKind::Move,
+        _ => ToolKind::Other,
+    }
+}
+
 pub(crate) fn build_initial_tool_call_with_message_meta(
     tool_request: &ToolRequest,
     message: &Message,
@@ -156,7 +169,7 @@ pub(crate) fn build_permission_tool_call_update(
     let arguments = serde_json::Value::Object(arguments);
     let mut fields = ToolCallUpdateFields::new()
         .title(default_tool_title(tool_name, Some(&arguments)))
-        .kind(ToolKind::default())
+        .kind(tool_kind(tool_name))
         .status(ToolCallStatus::Pending)
         .raw_input(edit_raw_input(tool_name, arguments));
 
@@ -376,11 +389,18 @@ pub(crate) fn tool_call_update_fields_from_response(
         ToolCallStatus::Completed
     };
 
+    let diff = extract_acp_diff(tool_response);
+    let kind = tool_request
+        .and_then(|request| request.tool_call.as_ref().ok())
+        .map(|call| tool_kind(&call.name.to_string()))
+        .or_else(|| diff.as_ref().map(|_| ToolKind::Edit));
     let mut fields = ToolCallUpdateFields::new().status(status);
+    if let Some(kind) = kind {
+        fields = fields.kind(kind);
+    }
     if let Some(raw_output) = extract_tool_raw_output(&tool_response.tool_result) {
         fields = fields.raw_output(raw_output);
     }
-    let diff = extract_acp_diff(tool_response);
     let mut content = if diff.is_some() {
         build_tool_call_content_without_text(&tool_response.tool_result)
     } else {
@@ -509,6 +529,7 @@ mod tests {
                 tool_call.raw_input,
                 Some(serde_json::json!({"path": "/tmp/snake.sh"}))
             );
+            assert_eq!(tool_call.kind, ToolKind::Edit);
         }
 
         #[test]
@@ -989,6 +1010,7 @@ mod tests {
 
             let fields = tool_call_update_fields_from_response(&response, None);
 
+            assert_eq!(fields.kind, Some(ToolKind::Edit));
             assert_eq!(
                 fields
                     .content

@@ -55,6 +55,7 @@ impl EditTools {
         working_dir: Option<&Path>,
     ) -> CallToolResult {
         let path = resolve_path(&params.path, working_dir);
+        let acp_path = path.to_string_lossy().to_string();
 
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -82,19 +83,19 @@ impl EditTools {
                 let mut result = CallToolResult::success(vec![visible_text(format!(
                     "{} {} ({} lines)\n\n{}",
                     action,
-                    params.path,
+                    acp_path,
                     line_count,
-                    unified_diff(&params.path, old_content.as_deref(), &params.content)
+                    unified_diff(&acp_path, old_content.as_deref(), &params.content)
                 ))]);
                 result.meta = Some(MetaObject(
                     serde_json::json!({
                         "acp_diff": {
-                            "path": params.path,
+                            "path": acp_path,
                             "oldText": old_content,
                             "newText": params.content,
                         },
                         "tool_locations": [{
-                            "path": params.path,
+                            "path": acp_path,
                             "line": 1,
                         }],
                     })
@@ -122,6 +123,7 @@ impl EditTools {
         working_dir: Option<&Path>,
     ) -> CallToolResult {
         let path = resolve_path(&params.path, working_dir);
+        let acp_path = path.to_string_lossy().to_string();
 
         let content = match fs::read_to_string(&path) {
             Ok(c) => c,
@@ -145,20 +147,20 @@ impl EditTools {
                 let new_lines = params.after.lines().count();
                 let mut result = CallToolResult::success(vec![visible_text(format!(
                     "Edited {} ({} lines -> {} lines)\n\n{}",
-                    params.path,
+                    acp_path,
                     old_lines,
                     new_lines,
-                    unified_diff(&params.path, Some(&content), &new_content)
+                    unified_diff(&acp_path, Some(&content), &new_content)
                 ))]);
                 result.meta = Some(MetaObject(
                     serde_json::json!({
                         "acp_diff": {
-                            "path": params.path,
+                            "path": acp_path,
                             "oldText": content,
                             "newText": new_content,
                         },
                         "tool_locations": [{
-                            "path": params.path,
+                            "path": acp_path,
                             "line": 1,
                         }],
                     })
@@ -534,6 +536,20 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("relative-edit.txt")).unwrap(),
             "after"
+        );
+        let acp_path = result
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("acp_diff"))
+            .and_then(|diff| diff.get("path"))
+            .and_then(|path| path.as_str())
+            .expect("expected ACP diff metadata");
+        assert_eq!(
+            acp_path,
+            dir.path()
+                .join("relative-edit.txt")
+                .to_string_lossy()
+                .as_ref()
         );
     }
 }
